@@ -218,11 +218,8 @@ class Scanner(object):
 
         try:
             with zf.open(info) as entry:
-                # The declared size is attacker-controlled, so this is only a
-                # cheap early reject, but it is also sufficient: `ZipExtFile`
-                # stops reading at `info.file_size`, so a header that
-                # understates the size cannot make the read below return more
-                # than the budget.
+                # Early reject based on declared size; also sufficient since
+                # `ZipExtFile` stops reading at `info.file_size`.
                 if budget is not None and info.file_size > budget:
                     if self.options.verbose:
                         print(f"[W] Skipping entry {info.filename}: "
@@ -238,13 +235,8 @@ class Scanner(object):
                 if budget is None:
                     entry_buffer.write(entry.read())
                 else:
-                    # `read()` stops at `info.file_size`, but that bounds what
-                    # is kept, not the decoder's own allocation: given no
-                    # length, `zipfile` reads as much compressed input as
-                    # `compress_size` declares and inflates it in one call
-                    # before trimming to the declared size. Chunked reads keep
-                    # a single call bounded even when the header understates
-                    # the size.
+                    # Read in chunks to bound allocation even when the header
+                    # understates the size.
                     while True:
                         chunk = entry.read(ENTRY_READ_CHUNK_SIZE)
                         if not chunk:
@@ -306,27 +298,11 @@ class Scanner(object):
                              should_scan: Callable[[bytes], bool] = None) -> Union[bytes, None]:
         """Decompress an XZ-compressed ZIP entry within a bounded budget.
 
-        `zipfile` cannot read method-95 entries, so their raw bytes are fed to
-        `lzma` here. `lzma.decompress()` would happily materialize gigabytes
-        from a few kilobytes of input, so decompression stops as soon as the
-        output would exceed the `entry_max_scan_size` budget, and the decoder
-        itself runs with a memory limit. A budget of 0 disables the size check,
-        while the decoder memory limit still applies.
-
-        `should_scan`, when given, is applied to the first `SCAN_MAGIC_SIZE`
-        bytes of the entry, so `--typing` can drop it before the rest is
-        materialized.
-
-        Returns the decompressed bytes, or None when the entry is too large,
-        filtered out, or the stream is malformed.
+        Returns the decompressed bytes, or None when the entry is rejected.
         """
         max_size = self.options.entry_max_scan_size
-        # 0 disables the budget, as documented; negative values are treated the same.
         budget = max_size if max_size > 0 else None
 
-        # The declared size is attacker-controlled, so this is a cheap early
-        # reject that saves reading the entry at all; the budget below is what
-        # actually holds when the header lies.
         if budget is not None and info.file_size > budget:
             if self.options.verbose:
                 print(f"[W] Skipping XZ entry {info.filename}: "
@@ -334,17 +310,12 @@ class Scanner(object):
             return None
 
         raw_zip.seek(data_offset)
-        # Read the compressed bytes in blocks instead of buffering the whole
-        # entry up front: `compress_size` is attacker-controlled too.
         input_remaining = info.compress_size
         decoder_memory_limit = max(budget or 0, MIN_DECODER_MEMORY)
         decompressor = lzma.LZMADecompressor(memlimit=decoder_memory_limit)
         output = bytearray()
         pending = b''
         filtered = should_scan is None
-        # Where the current stream's output starts, and how many streams are
-        # already complete: a failed tail is dropped back to `stream_start`,
-        # the way `lzma.decompress()` only keeps completed streams.
         stream_start = 0
         completed_streams = 0
         while True:
@@ -356,9 +327,6 @@ class Scanner(object):
                     block = raw_zip.read(min(input_remaining, XZ_COMPRESSED_READ_SIZE))
                     input_remaining -= len(block)
                 if not block:
-                    # The input ended inside a stream. `lzma.decompress()`
-                    # rejects this even when earlier streams completed, so the
-                    # entry is malformed rather than a valid prefix.
                     print(f"[E] Failed to decompress {info.filename}: truncated XZ stream",
                           file=sys.stderr)
                     return None
@@ -370,18 +338,12 @@ class Scanner(object):
             else:
                 max_length = budget + 1 - len(output)
             if not filtered:
-                # Stop as soon as `_should_scan()` has the bytes it needs.
                 peek = SCAN_MAGIC_SIZE - len(output)
                 max_length = peek if max_length < 0 else min(max_length, peek)
 
             try:
                 chunk = decompressor.decompress(block, max_length=max_length)
             except lzma.LZMAError as e:
-                # A tail that is not a stream (trailing junk) is ignored and
-                # the completed streams are kept, as `lzma.decompress()` does.
-                # A memory-limit refusal is not a bad tail: the data asked for
-                # more decoder memory than allowed, so the entry is rejected
-                # rather than scanned in part.
                 if completed_streams and 'memory usage limit' not in str(e).lower():
                     del output[stream_start:]
                     break
@@ -396,8 +358,6 @@ class Scanner(object):
                           f"decompressed size exceeds {budget}")
                 return None
 
-            # The filter sees the entry's first bytes, so it waits until they
-            # exist instead of judging a short first stream.
             if not filtered and len(output) >= SCAN_MAGIC_SIZE:
                 if not should_scan(bytes(output[:SCAN_MAGIC_SIZE])):
                     return None
@@ -405,12 +365,8 @@ class Scanner(object):
 
             if decompressor.eof:
                 completed_streams += 1
-                # XZ allows concatenated streams, and `lzma.decompress()` consumes them all.
                 pending = decompressor.unused_data
                 stream_start = len(output)
-                # Stream Padding is a multiple of four null bytes between or
-                # after streams. It is valid XZ, so it is skipped rather than
-                # mistaken for a new stream that the input cuts short.
                 padding = 0
                 while True:
                     stripped = pending.lstrip(b'\x00')
